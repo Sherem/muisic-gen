@@ -24,6 +24,8 @@ from scamp import Session
 import sys
 import re
 import readline  # enables arrow-key cursor movement & session history
+import threading
+import time
 
 # ─── Note name → semitone offset from C ────────────────────────────────────────
 
@@ -93,6 +95,9 @@ def main():
     bpm = 90
     base_octave = 4
     duration = 2.0  # beats
+    metro_on = False
+    metro_stop = threading.Event()
+    metro_thread = None
 
     print("=" * 56)
     print("  🎹  SCAMP Chord Player")
@@ -105,6 +110,7 @@ def main():
     print("  bpm <n>   — set tempo       (current: {})".format(bpm))
     print("  oct <n>   — set octave 1-7  (current: {})".format(base_octave))
     print("  dur <n>   — beat duration   (current: {})".format(duration))
+    print("  metro     — toggle metronome on/off")
     print("  q / quit  — exit")
     print()
 
@@ -112,6 +118,44 @@ def main():
     session = Session()
     session.tempo = bpm
     piano = session.new_part("piano")  # uses default Merlin.sf2 piano sound
+    # High woodblock for beat 1 (accent), low woodblock for other beats
+    click = session.new_part("Wood Block", preset=115)
+
+    def metronome_loop(stop_event, beats_per_bar=4):
+        """Background metronome using start_note/end_note (non-blocking)."""
+        beat = 0
+        while not stop_event.is_set():
+            pitch = 80 if beat == 0 else 72
+            vol = 1.0 if beat == 0 else 0.5
+            note = click.start_note(pitch, vol)
+            # Note duration ~100ms
+            if stop_event.wait(0.1):
+                note.end()
+                return
+            note.end()
+            # Wait remainder of beat
+            beat_dur = 60.0 / session.tempo
+            remaining = beat_dur - 0.1
+            if remaining > 0 and stop_event.wait(remaining):
+                return
+            beat = (beat + 1) % beats_per_bar
+
+    def start_metronome():
+        nonlocal metro_thread, metro_on
+        metro_stop.clear()
+        metro_thread = threading.Thread(
+            target=metronome_loop, args=(metro_stop,), daemon=True
+        )
+        metro_thread.start()
+        metro_on = True
+
+    def stop_metronome():
+        nonlocal metro_thread, metro_on
+        metro_stop.set()
+        if metro_thread:
+            metro_thread.join(timeout=2)
+            metro_thread = None
+        metro_on = False
 
     print("Ready! Type chords:\n")
 
@@ -128,6 +172,7 @@ def main():
         # ── Handle commands ────────────────────────────────────────────────
         low = raw.lower()
         if low in ("q", "quit", "exit"):
+            stop_metronome()
             print("Bye!")
             break
 
@@ -160,6 +205,15 @@ def main():
                 print("  Usage: dur <number>")
             continue
 
+        if low == "metro":
+            if metro_on:
+                stop_metronome()
+                print("  🔇 Metronome OFF")
+            else:
+                start_metronome()
+                print("  🔊 Metronome ON ({} BPM)".format(int(session.tempo)))
+            continue
+
         # ── Parse and play chords ──────────────────────────────────────────
         tokens = tokenize_input(raw)
         chords = []
@@ -179,8 +233,14 @@ def main():
 
         # Play the chord progression
         for name, notes in chords:
-            # Play all notes of the chord simultaneously
-            piano.play_chord(notes, [0.8] * len(notes), duration)
+            # Start all notes of the chord simultaneously (non-blocking)
+            handles = [piano.start_note(n, 0.8) for n in notes]
+            # Hold for duration in real time
+            beat_dur = 60.0 / session.tempo
+            time.sleep(duration * beat_dur)
+            # Release all notes
+            for h in handles:
+                h.end()
 
         print()
 
