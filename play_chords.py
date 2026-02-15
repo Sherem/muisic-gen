@@ -1,31 +1,32 @@
 #!/usr/bin/env python3
 """
-CLI Chord Player — enter chord names and hear them played on piano via SCAMP.
+CLI Chord Player — enter chord names and hear them played on piano.
+
+Uses the track-based Engine (engine.py) for playback.
+Each track runs in its own thread, driven by a central Timer.
 
 Usage:
     python play_chords.py
 
-Then type chords separated by spaces or commas, e.g.:
-    Fm G C F
-    Am, Dm, G, C
-
-Supported chord formats:
-    C, Cm, C7, Cm7, Cmaj7, Cdim, Caug, Csus2, Csus4, C9, Cm9
-    (any root note: C C# Db D D# Eb E F F# Gb G G# Ab A A# Bb B)
-
 Commands:
-    q / quit / exit  — exit the program
-    bpm <number>     — change tempo (default 90)
-    oct <number>     — change base octave (default 4)
-    dur <number>     — change chord duration in beats (default 2)
+    <chords>         — e.g. Fm G C F  or  Am, Dm, G7, C
+    bpm <n>          — set tempo (default 90)
+    oct <n>          — set base octave 1-7 (default 4)
+    dur <n>          — chord duration in beats (default 2)
+    sustain          — toggle sustain on/off
+    metro            — toggle metronome
+    mute <track>     — mute a track (piano, metronome)
+    unmute <track>   — unmute a track
+    solo <track>     — solo a track
+    unsolo <track>   — unsolo a track
+    tracks           — list all tracks and their status
+    q / quit / exit  — exit
 """
 
-from scamp import Session
-import sys
 import re
 import readline  # enables arrow-key cursor movement & session history
-import threading
-import time
+
+from engine import Engine, NoteEvent, NoteType
 
 # ─── Note name → semitone offset from C ────────────────────────────────────────
 
@@ -60,102 +61,101 @@ CHORD_INTERVALS = {
     "5":     [0, 7],             # power chord
 }
 
-# Regex to parse a chord symbol, e.g. "F#m7", "Bb", "Gsus4"
 CHORD_RE = re.compile(
     r"^([A-G][#b]?)(m(?:aj)?7|m9|m6|m|dim7|dim|aug|sus[24]|add9|maj7|9|7|6|5)?$"
 )
 
 
-def parse_chord(symbol: str, base_octave: int = 4) -> list[int] | None:
-    """Parse a chord symbol and return a list of MIDI note numbers."""
+def parse_chord(symbol: str, base_octave: int = 4) -> tuple[str, list[int]] | None:
+    """Parse a chord symbol → (chord_name, [midi_pitches]) or None."""
     m = CHORD_RE.match(symbol.strip())
     if not m:
         return None
-
     root_name = m.group(1)
     quality = m.group(2) or ""
-
-    if root_name not in NOTE_MAP:
+    if root_name not in NOTE_MAP or quality not in CHORD_INTERVALS:
         return None
-    if quality not in CHORD_INTERVALS:
-        return None
-
     root_midi = 12 * (base_octave + 1) + NOTE_MAP[root_name]
-    intervals = CHORD_INTERVALS[quality]
-    return [root_midi + i for i in intervals]
+    pitches = [root_midi + i for i in CHORD_INTERVALS[quality]]
+    return (symbol.strip(), pitches)
+
+
+def chords_to_events(
+    symbols: list[str], base_octave: int, duration: float, sustain: bool = False,
+) -> list[NoteEvent]:
+    """Convert chord symbol strings into NoteEvent list."""
+    events = []
+    for sym in symbols:
+        result = parse_chord(sym, base_octave)
+        if result is None:
+            print(f"  ⚠  Unknown chord: '{sym}' — skipping")
+            continue
+        name, pitches = result
+        events.append(NoteEvent(
+            pitches=pitches,
+            velocity=0.8,
+            duration_beats=duration,
+            sustain=sustain,
+            chord_name=name,
+            note_type=NoteType.CHORD,
+        ))
+    return events
 
 
 def tokenize_input(raw: str) -> list[str]:
-    """Split user input by commas and/or whitespace, stripping empties."""
+    """Split user input by commas and/or whitespace."""
     parts = re.split(r"[,\s]+", raw.strip())
     return [p for p in parts if p]
+
+
+def print_tracks(engine: Engine):
+    """Print status of all tracks."""
+    if not engine.tracks:
+        print("  (no tracks)")
+        return
+    for name, track in engine.tracks.items():
+        flags = []
+        if track.meta.muted:
+            flags.append("MUTED")
+        if track.meta.solo:
+            flags.append("SOLO")
+        status = " [" + ", ".join(flags) + "]" if flags else ""
+        n_events = len(track.events)
+        loop = "loop" if track.looping else "once"
+        print(f"  {name:12s}  inst={track.meta.instrument_name:12s}  "
+              f"events={n_events}  {loop}{status}")
 
 
 def main():
     bpm = 90
     base_octave = 4
-    duration = 2.0  # beats
-    metro_on = False
-    metro_stop = threading.Event()
-    metro_thread = None
+    duration = 2.0
+    sustain = False
 
     print("=" * 56)
-    print("  🎹  SCAMP Chord Player")
+    print("  🎹  SCAMP Chord Player  (track engine)")
     print("=" * 56)
     print()
-    print("Enter chords separated by spaces or commas.")
-    print("Examples:  Fm G C F   |   Am, Dm, G7, C")
+    print("Enter chords: Fm G C F  |  Am, Dm, G7, C")
     print()
     print("Commands:")
-    print("  bpm <n>   — set tempo       (current: {})".format(bpm))
-    print("  oct <n>   — set octave 1-7  (current: {})".format(base_octave))
-    print("  dur <n>   — beat duration   (current: {})".format(duration))
-    print("  metro     — toggle metronome on/off")
-    print("  q / quit  — exit")
+    print("  bpm <n>        — tempo          (current: {})".format(bpm))
+    print("  oct <n>        — octave 1-7     (current: {})".format(base_octave))
+    print("  dur <n>        — beat duration  (current: {})".format(duration))
+    print("  sustain        — toggle sustain (current: {})".format(
+        "ON" if sustain else "OFF"))
+    print("  metro          — toggle metronome")
+    print("  mute <track>   — mute track")
+    print("  unmute <track> — unmute track")
+    print("  solo <track>   — solo track")
+    print("  unsolo <track> — unsolo track")
+    print("  tracks         — list tracks")
+    print("  q / quit       — exit")
     print()
 
-    # ── Set up SCAMP session with piano soundfont ──────────────────────────
-    session = Session()
-    session.tempo = bpm
-    piano = session.new_part("piano")  # uses default Merlin.sf2 piano sound
-    # High woodblock for beat 1 (accent), low woodblock for other beats
-    click = session.new_part("Wood Block", preset=115)
-
-    def metronome_loop(stop_event, beats_per_bar=4):
-        """Background metronome using start_note/end_note (non-blocking)."""
-        beat = 0
-        while not stop_event.is_set():
-            pitch = 80 if beat == 0 else 72
-            vol = 1.0 if beat == 0 else 0.5
-            note = click.start_note(pitch, vol)
-            # Note duration ~100ms
-            if stop_event.wait(0.1):
-                note.end()
-                return
-            note.end()
-            # Wait remainder of beat
-            beat_dur = 60.0 / session.tempo
-            remaining = beat_dur - 0.1
-            if remaining > 0 and stop_event.wait(remaining):
-                return
-            beat = (beat + 1) % beats_per_bar
-
-    def start_metronome():
-        nonlocal metro_thread, metro_on
-        metro_stop.clear()
-        metro_thread = threading.Thread(
-            target=metronome_loop, args=(metro_stop,), daemon=True
-        )
-        metro_thread.start()
-        metro_on = True
-
-    def stop_metronome():
-        nonlocal metro_thread, metro_on
-        metro_stop.set()
-        if metro_thread:
-            metro_thread.join(timeout=2)
-            metro_thread = None
-        metro_on = False
+    # ── Initialise engine ──────────────────────────────────────────────────
+    engine = Engine(bpm)
+    engine.create_track("piano", "piano")
 
     print("Ready! Type chords:\n")
 
@@ -164,27 +164,31 @@ def main():
             raw = input("▶ ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\nBye!")
+            engine.stop()
             break
 
         if not raw:
             continue
 
-        # ── Handle commands ────────────────────────────────────────────────
         low = raw.lower()
+
+        # ── Quit ───────────────────────────────────────────────────────────
         if low in ("q", "quit", "exit"):
-            stop_metronome()
+            engine.stop()
             print("Bye!")
             break
 
+        # ── BPM ────────────────────────────────────────────────────────────
         if low.startswith("bpm "):
             try:
                 bpm = int(raw.split()[1])
-                session.tempo = bpm
+                engine.bpm = bpm
                 print(f"  Tempo set to {bpm} BPM")
             except (ValueError, IndexError):
                 print("  Usage: bpm <number>")
             continue
 
+        # ── Octave ─────────────────────────────────────────────────────────
         if low.startswith("oct "):
             try:
                 val = int(raw.split()[1])
@@ -197,6 +201,7 @@ def main():
                 print("  Usage: oct <number>")
             continue
 
+        # ── Duration ───────────────────────────────────────────────────────
         if low.startswith("dur "):
             try:
                 duration = float(raw.split()[1])
@@ -205,43 +210,79 @@ def main():
                 print("  Usage: dur <number>")
             continue
 
+        # ── Sustain toggle ─────────────────────────────────────────────────
+        if low == "sustain":
+            sustain = not sustain
+            print(f"  Sustain {'ON' if sustain else 'OFF'}")
+            continue
+
+        # ── Metronome ──────────────────────────────────────────────────────
         if low == "metro":
-            if metro_on:
-                stop_metronome()
+            if engine.metronome_on:
+                engine.stop_metronome()
                 print("  🔇 Metronome OFF")
             else:
-                start_metronome()
-                print("  🔊 Metronome ON ({} BPM)".format(int(session.tempo)))
+                engine.start_metronome()
+                print("  🔊 Metronome ON ({} BPM)".format(int(engine.bpm)))
             continue
 
-        # ── Parse and play chords ──────────────────────────────────────────
-        tokens = tokenize_input(raw)
-        chords = []
-        for tok in tokens:
-            notes = parse_chord(tok, base_octave)
-            if notes is None:
-                print(f"  ⚠  Unknown chord: '{tok}' — skipping")
+        # ── Mute / Unmute ──────────────────────────────────────────────────
+        if low.startswith("mute "):
+            name = raw.split()[1] if len(raw.split()) > 1 else ""
+            track = engine.get_track(name)
+            if track:
+                track.meta.muted = True
+                print(f"  {name} muted")
             else:
-                chords.append((tok, notes))
-
-        if not chords:
+                print(f"  Track '{name}' not found")
             continue
 
-        # Display what we're about to play
-        chord_names = " → ".join(name for name, _ in chords)
+        if low.startswith("unmute "):
+            name = raw.split()[1] if len(raw.split()) > 1 else ""
+            track = engine.get_track(name)
+            if track:
+                track.meta.muted = False
+                print(f"  {name} unmuted")
+            else:
+                print(f"  Track '{name}' not found")
+            continue
+
+        # ── Solo / Unsolo ──────────────────────────────────────────────────
+        if low.startswith("solo "):
+            name = raw.split()[1] if len(raw.split()) > 1 else ""
+            track = engine.get_track(name)
+            if track:
+                track.meta.solo = True
+                print(f"  {name} soloed")
+            else:
+                print(f"  Track '{name}' not found")
+            continue
+
+        if low.startswith("unsolo "):
+            name = raw.split()[1] if len(raw.split()) > 1 else ""
+            track = engine.get_track(name)
+            if track:
+                track.meta.solo = False
+                print(f"  {name} unsoloed")
+            else:
+                print(f"  Track '{name}' not found")
+            continue
+
+        # ── List tracks ────────────────────────────────────────────────────
+        if low == "tracks":
+            print_tracks(engine)
+            continue
+
+        # ── Parse chords and play on piano track ──────────────────────────
+        tokens = tokenize_input(raw)
+        events = chords_to_events(tokens, base_octave, duration, sustain)
+
+        if not events:
+            continue
+
+        chord_names = " → ".join(e.chord_name for e in events)
         print(f"  Playing: {chord_names}")
-
-        # Play the chord progression
-        for name, notes in chords:
-            # Start all notes of the chord simultaneously (non-blocking)
-            handles = [piano.start_note(n, 0.8) for n in notes]
-            # Hold for duration in real time
-            beat_dur = 60.0 / session.tempo
-            time.sleep(duration * beat_dur)
-            # Release all notes
-            for h in handles:
-                h.end()
-
+        engine.play_once("piano", events)
         print()
 
 
