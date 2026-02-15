@@ -149,6 +149,9 @@ def main():
     print("  unmute <track> — unmute track")
     print("  solo <track>   — solo track")
     print("  unsolo <track> — unsolo track")
+    print("  loop: <chords> — loop chords (e.g. loop: Am Dm G C)")
+    print("  + <chords>     — append chords to piano track")
+    print("  stop           — stop piano loop")
     print("  tracks         — list tracks")
     print("  q / quit       — exit")
     print()
@@ -266,6 +269,55 @@ def main():
                 print(f"  {name} unsoloed")
             else:
                 print(f"  Track '{name}' not found")
+            continue
+
+        # ── Loop / Stop ────────────────────────────────────────────────
+        if low.startswith("loop:"):
+            chord_part = raw[5:].strip()  # everything after "loop:"
+            if not chord_part:
+                print("  Usage: loop: Am Dm G C")
+                continue
+            tokens = tokenize_input(chord_part)
+            events = chords_to_events(tokens, base_octave, duration, sustain)
+            if not events:
+                continue
+            track = engine.get_track("piano")
+            if track:
+                track.looping = True
+                track.set_events(events)
+                if not engine.timer.is_running:
+                    engine.timer.start()
+                names = " → ".join(e.chord_name for e in events)
+                print(f"  🔁 Looping: {names}")
+            continue
+
+        if low == "stop":
+            track = engine.get_track("piano")
+            if track:
+                track.looping = False
+                track.reset()
+                print("  ⏹  Piano stopped")
+            continue
+
+        # ── Append chords ─────────────────────────────────────────────
+        if raw.startswith("+"):
+            chord_part = raw[1:].strip()
+            if not chord_part:
+                print("  Usage: + Am Dm G C")
+                continue
+            tokens = tokenize_input(chord_part)
+            new_events = chords_to_events(tokens, base_octave, duration, sustain)
+            if not new_events:
+                continue
+            track = engine.get_track("piano")
+            if track:
+                track.events.extend(new_events)
+                names = " → ".join(e.chord_name for e in new_events)
+                total = " → ".join(e.chord_name for e in track.events)
+                print(f"  + Appended: {names}")
+                print(f"  Track now: {total}")
+                if not engine.timer.is_running:
+                    engine.timer.start()
             continue
 
         # ── List tracks ────────────────────────────────────────────────────
